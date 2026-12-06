@@ -266,7 +266,29 @@ class Wavelets(object):
 def smooth_map_with_gaussbeam(mapp,info,FWHM):
 
     if info.work_in_healpix:
-         return hp.sphtfunc.smoothing(mapp, FWHM)
+        # healpy.smoothing is the CPU path. GMaster has no separate smooth;
+        # it is map2alm, the Gaussian beam, then alm2map. sht_backend healpy
+        # or ducc0 keeps the healpy call.
+        from .sht import alm2map, map2alm, resolve_sht_backend
+        backend = resolve_sht_backend(getattr(info, "sht_backend", "auto") or "auto")
+        if backend != "gmaster":
+            return hp.sphtfunc.smoothing(mapp, FWHM)
+        sky = np.asarray(mapp, dtype=np.float64).reshape(-1)
+        nside = hp.npix2nside(sky.size)
+        lmax = 3 * nside - 1
+        alm, used = map2alm(sky, lmax=lmax, niter=3, backend="gmaster")
+        if used != "gmaster":
+            return hp.sphtfunc.smoothing(mapp, FWHM)
+        alm = np.array(alm, dtype=np.complex128, copy=True)
+        hp.smoothalm(alm, fwhm=float(FWHM), inplace=True)
+        out, used = alm2map(alm, nside=nside, lmax=lmax, backend="gmaster")
+        if used != "gmaster":
+            return hp.sphtfunc.smoothing(mapp, FWHM)
+        bad = sky == hp.UNSEEN
+        if np.any(bad):
+            out = np.array(out, copy=True)
+            out[bad] = hp.UNSEEN
+        return out
     elif info.work_in_car:
         alms = curvedsky.map2alm(mapp,lmax=info.ELLMAX+1)
         smoothing_function= hp.gauss_beam(FWHM,lmax=info.ELLMAX+1)
@@ -522,7 +544,7 @@ class scale_info(object):
                 print("fsky at scale "+str(j)+" is "+str(np.sum(dgraded_mask)/dgraded_mask.shape[0]),flush=True)
                 assert np.sum(dgraded_mask)>0
 
-            smoothed_mask = hp.sphtfunc.smoothing(dgraded_mask,FWHM_pix[j])
+            smoothed_mask = smooth_map_with_gaussbeam(dgraded_mask, info, FWHM_pix[j])
             fskyinv = np.zeros(smoothed_mask.shape)
             fskyinv[smoothed_mask!=0] = 1.0/smoothed_mask[smoothed_mask!=0]
             fskyinv[smoothed_mask==0] = 1.0e100
@@ -1200,9 +1222,9 @@ class scale_info(object):
                          dgraded_mask[dgraded_mask!=0]=1
                          print("fsky at scale "+str(j)+" is "+str(np.sum(dgraded_mask)/dgraded_mask.shape[0]),flush=True)
                     assert np.sum(dgraded_mask)>0
-                    fsky = hp.smoothing(dgraded_mask,self.FWHM_pix[j])
+                    fsky = smooth_map_with_gaussbeam(dgraded_mask, info, self.FWHM_pix[j])
                     fsky[fsky==0] = 1e-100
-                    wavelet_coeff_map = wavelet_coeff_map - hp.smoothing(dgraded_mask * wavelet_coeff_map,self.FWHM_pix[j])/fsky
+                    wavelet_coeff_map = wavelet_coeff_map - smooth_map_with_gaussbeam(dgraded_mask * wavelet_coeff_map, info, self.FWHM_pix[j]) / fsky
                 maps_list.append(np.asarray(wavelet_coeff_map, dtype=np.float64).reshape(-1))
         maps_fp = np.stack(maps_list, axis=0)
         if info.work_in_car:

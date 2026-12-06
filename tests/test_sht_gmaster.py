@@ -140,3 +140,25 @@ def test_paired_transforms_match_healpy(nside, lmax):
         assert rms <= 1e-4 and polar <= 1e-4, (
             f"paired alm2map nside={nside} rel_rms={rms:.3e} polar={polar:.3e}"
         )
+
+
+def test_gmaster_smooth_matches_healpy_and_cpu_stays_healpy():
+    """Gaussian smoothing uses GMaster only when that backend is selected."""
+    from pyilc.wavelets import smooth_map_with_gaussbeam
+
+    class Info:
+        work_in_healpix = True
+        sht_backend = "healpy"
+
+    rng = np.random.default_rng(7)
+    sky = rng.standard_normal(12 * 64 * 64)
+    fwhm = np.radians(30.0 / 60.0)
+    cpu = smooth_map_with_gaussbeam(sky, Info(), fwhm)
+    ref = hp.smoothing(sky, fwhm=fwhm)
+    assert np.allclose(cpu, ref)
+
+    _require_gmaster()
+    Info.sht_backend = "gmaster"
+    gpu = smooth_map_with_gaussbeam(sky, Info(), fwhm)
+    rms = _rel_rms(gpu, ref)
+    assert rms <= 1e-4, f"smooth rel_rms={rms:.3e}"

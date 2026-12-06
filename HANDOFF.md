@@ -67,5 +67,5 @@ Measured on GPU 1 with real float64 precision:
    - **Line 650–668**: Direct allocation of covariance arrays in `(P, F, F)` shape. The legacy code allocates `(F, F, P)` then calls `np.transpose(covmat_temp_sliced, (2, 1, 0))`, which does a multi-gigabyte memory copy. Allocating directly in `(P, F, F)` eliminates this transpose completely.
    - **Line 697**: Response check `np.einsum('pi,ia->ap', weights_sliced, A_mix)` is currently done on CPU. Replace with GPU matrix multiplication `weights @ A_mix`.
    - **Line 1205–1232**: In `scale_info.ILC_at_scale_j`, the combination $m_{\rm ILC}(p) = \sum_a w_a(p) m_a(p)$ is done in a Python loop over channels. Connect it directly to `apply_weights_to_maps(weights, maps, backend=backend)` on GPU.
-3. **Spherical Harmonics Acceleration (Optional)**:
-   Investigate replacing healpy CPU spherical harmonic transforms with `torch-harmonics` (which is already installed in the venv: `torch-harmonics 0.9.2`) or `ducc0` GPU if available.
+3. **Spherical Harmonics**:
+   HILC does **not** use the GPU weight backend (tiny F×F solve per scale). On CUDA, `sht_backend: auto` sends HEALPix `map2alm` / `alm2map` through GMaster. `ducc0` and `healpy` stay selectable. YAML: `sht_backend`, `sht_niter` (default 3), `sht_nthreads`. torch-harmonics is equiangular, not HEALPix. A flamingo nside=2048, ℓmax=4096 CPU comparison: healpy `iter=3` 2.41 s, ducc0 niter=3 1.45 s.
