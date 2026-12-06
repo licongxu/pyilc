@@ -28,14 +28,14 @@ def _rel_rms(got, ref) -> float:
     return float(np.sqrt(np.mean((got - ref) ** 2)) / den)
 
 
-def _write_maps(directory: Path) -> list[str]:
+def _write_maps(directory: Path, nside: int = _NSIDE, ellmax: int = _ELLMAX) -> list[str]:
     # synfast draws from the global numpy RNG. Reseed on every call so the
     # GPU run and the CPU run start from the same sky.
     np.random.seed(4)
     rng = np.random.default_rng(4)
-    cls = np.zeros(_ELLMAX + 1)
+    cls = np.zeros(ellmax + 1)
     cls[2:] = 1.0
-    cmb = hp.synfast(cls, _NSIDE, lmax=_ELLMAX - 8, new=True)
+    cmb = hp.synfast(cls, nside, lmax=ellmax - 8, new=True)
     paths = []
     for i in range(2):
         path = directory / f"freq{i}.fits"
@@ -49,7 +49,15 @@ def _write_maps(directory: Path) -> list[str]:
     return paths
 
 
-def _yaml(directory: Path, maps: list[str], backend: str, kind: str) -> Path:
+def _yaml(
+    directory: Path,
+    maps: list[str],
+    backend: str,
+    kind: str,
+    nside: int = _NSIDE,
+    ellmax: int = _ELLMAX,
+    gn_fwhm: list[float] | None = None,
+) -> Path:
     common = {
         "output_dir": str(directory) + "/",
         "output_prefix": "",
@@ -57,7 +65,7 @@ def _yaml(directory: Path, maps: list[str], backend: str, kind: str) -> Path:
         "save_weights": "no",
         "save_as": "fits",
         "work_in_healpix": "true",
-        "ELLMAX": _ELLMAX,
+        "ELLMAX": ellmax,
         "taper_width": 0,
         "N_freqs": 2,
         "bandpass_type": "DeltaBandpasses",
@@ -65,7 +73,7 @@ def _yaml(directory: Path, maps: list[str], backend: str, kind: str) -> Path:
         "freq_map_files": maps,
         "beam_type": "Gaussians",
         "beam_FWHM_arcmin": [30.0, 10.0],
-        "N_side": _NSIDE,
+        "N_side": nside,
         "ILC_preserved_comp": "CMB",
         "N_deproj": 0,
         "ILC_deproj_comps": [],
@@ -84,7 +92,7 @@ def _yaml(directory: Path, maps: list[str], backend: str, kind: str) -> Path:
         common.update({
             "wavelet_type": "GaussianNeedlets",
             "N_scales": 2,
-            "GN_FWHM_arcmin": [120.0],
+            "GN_FWHM_arcmin": [120.0] if gn_fwhm is None else list(gn_fwhm),
             "FWHM_pix": [0.3, 0.3],
         })
     else:
@@ -97,11 +105,18 @@ def _yaml(directory: Path, maps: list[str], backend: str, kind: str) -> Path:
     return path
 
 
-def _run(root: Path, backend: str, kind: str) -> np.ndarray:
+def _run(
+    root: Path,
+    backend: str,
+    kind: str,
+    nside: int = _NSIDE,
+    ellmax: int = _ELLMAX,
+    gn_fwhm: list[float] | None = None,
+) -> np.ndarray:
     work = root / f"{kind}_{backend}"
     work.mkdir()
-    maps = _write_maps(work)
-    info = ILCInfo(str(_yaml(work, maps, backend, kind)))
+    maps = _write_maps(work, nside=nside, ellmax=ellmax)
+    info = ILCInfo(str(_yaml(work, maps, backend, kind, nside=nside, ellmax=ellmax, gn_fwhm=gn_fwhm)))
     info.read_bandpasses()
     info.read_beams()
     info.read_maps()
@@ -136,3 +151,38 @@ def test_nilc_and_hilc_gpu_matches_cpu(tmp_path):
         assert cpu.shape == gpu.shape == (12 * _NSIDE * _NSIDE,)
         assert np.isfinite(gpu).all()
         assert rms <= 1e-3, f"{kind} rel_rms={rms:.3e}"
+
+
+def test_nilc_coarse_scale_gpu_matches_cpu(tmp_path):
+    """One needlet scale is stored below the output band limit.
+
+    ``3 * nside_scale - 1 < ELLMAX``, so synthesize must use that alm's own
+    lmax. The output map still agrees between the GPU and ducc0 paths.
+    """
+    from pyilc.wavelets import scale_info
+
+    info = available_sht()
+    assert info["gmaster"] and info["ducc0"]
+    nside, ellmax = 64, 128
+    gn = [1800.0]
+    root = Path(tmp_path)
+    probe = root / "probe"
+    probe.mkdir()
+    maps = _write_maps(probe, nside=nside, ellmax=ellmax)
+    meta = ILCInfo(str(_yaml(probe, maps, "ducc0", "nilc", nside=nside, ellmax=ellmax, gn_fwhm=gn)))
+    meta.read_bandpasses()
+    meta.read_beams()
+    meta.read_maps()
+    wv = Wavelets(N_scales=meta.N_scales, ELLMAX=meta.ELLMAX, tol=1.0e-6, taper_width=meta.taper_width)
+    wv.GaussianNeedlets(FWHM_arcmin=meta.GN_FWHM_arcmin)
+    scales = scale_info(wv, meta)
+    truncated = [int(ns) for ns in scales.N_side_to_use if 3 * int(ns) - 1 < ellmax]
+    print(f"coarse N_side_to_use={list(map(int, scales.N_side_to_use))} truncated={truncated}", flush=True)
+    assert truncated, "this case never synthesizes a short alm"
+    cpu = _run(root, "ducc0", "nilc", nside=nside, ellmax=ellmax, gn_fwhm=gn)
+    gpu = _run(root, "gmaster", "nilc", nside=nside, ellmax=ellmax, gn_fwhm=gn)
+    rms = _rel_rms(gpu, cpu)
+    print(f"nilc-coarse gpu-vs-cpu rel_rms={rms:.3e}", flush=True)
+    assert cpu.shape == gpu.shape == (12 * nside * nside,)
+    assert np.isfinite(gpu).all()
+    assert rms <= 1e-3, f"nilc-coarse rel_rms={rms:.3e}"

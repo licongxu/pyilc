@@ -1400,16 +1400,18 @@ def synthesize(wv_maps=None, wv=None, N_side_out=None,geom_out=None, info=None):
             out_map += curvedsky.alm2map(temp_alm_filt, tmap)
 
     if work_in_healpix:
-        lmax_out = int(np.amin(np.array([wv.ELLMAX, 3*N_side_out-1])))
-        # Pair only the alms that already match this lmax. A truncated coarse
-        # scale keeps the one-at-a-time call it had before.
-        same = [a for a in filtered if np.asarray(a).shape[-1] == hp.Alm.getsize(lmax_out)]
-        rest = [a for a in filtered if np.asarray(a).shape[-1] != hp.Alm.getsize(lmax_out)]
-        if same:
-            for mapp in alm2maps_info(same, nside=N_side_out, lmax=lmax_out, info=info):
+        # A coarse scale is analyzed only up to lmax = 3*nside-1, so its alm is
+        # shorter than the output band. Synthesize at that alm's own lmax, as
+        # healpy does when lmax is omitted. The output lmax makes GMaster reject
+        # the length and makes ducc0 read the short vector as a longer alm.
+        groups = {}
+        for alm in filtered:
+            row = np.asarray(alm)
+            groups.setdefault(int(row.shape[-1]), []).append(row)
+        for nalm, alms in groups.items():
+            lmax = int(hp.Alm.getlmax(nalm))
+            for mapp in alm2maps_info(alms, nside=N_side_out, lmax=lmax, info=info):
                 out_map += mapp
-        for alm in rest:
-            out_map += alm2map_info(alm, nside=N_side_out, lmax=lmax_out, info=info)
 
     return out_map
 
