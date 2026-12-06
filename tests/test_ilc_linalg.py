@@ -17,8 +17,11 @@ import pytest
 
 from pyilc.ilc_linalg import (
     apply_weights_to_maps,
+    assemble_cov_from_pair_maps,
     available_backends,
     compute_ilc_weights_from_cov,
+    ilc_pixel_pipeline,
+    ilc_response,
     resolve_backend,
 )
 
@@ -70,16 +73,20 @@ def test_numba_matches_numpy():
     _assert_response(w_nb, A)
 
 
-def test_jax_matches_numpy_and_response():
+def _require_jax():
     backends = available_backends()
-    if not backends["jax"]:
-        pytest.skip("jax not available")
-    cov = _spd_cov(256, 6, seed=5)
-    A = _mixing(6, 2, seed=6)
+    assert backends["jax"], "JAX is required on this GPU host; skipping is a fail"
+    return backends
+
+
+@pytest.mark.parametrize("n_pix,n_freq,n_comp", [(64, 4, 1), (96, 6, 2), (48, 5, 3)])
+def test_jax_matches_numpy_and_response(n_pix, n_freq, n_comp):
+    _require_jax()
+    cov = _spd_cov(n_pix, n_freq, seed=5 + n_comp)
+    A = _mixing(n_freq, n_comp, seed=6 + n_comp)
     w_np, _ = compute_ilc_weights_from_cov(cov, A, backend="numpy")
     w_jx, used = compute_ilc_weights_from_cov(cov, A, backend="jax")
     assert used == "jax"
-    # float64 GPU path should track the CPU reference tightly
     np.testing.assert_allclose(w_jx, w_np, rtol=1e-9, atol=1e-9)
     _assert_response(w_jx, A, tol=1e-8)
 
@@ -107,6 +114,37 @@ def test_auto_backend_resolves():
     _assert_response(w, A)
 
 
+def test_auto_prefers_jax_when_gpu_visible():
+    backends = _require_jax()
+    assert backends["jax_gpu"], "a visible GPU is required for auto→jax"
+    assert resolve_backend("auto") == "jax"
+
+
+def test_ilc_response_tiny_literal_numpy_and_jax():
+    # w @ a for two pixels: (1,2)·(1,1)=3 and (0,4)·(1,1)=4
+    weights = np.array([[1.0, 2.0], [0.0, 4.0]])
+    A = np.array([[1.0], [1.0]])
+    resp_np, used_np = ilc_response(weights, A, backend="numpy")
+    assert used_np == "numpy"
+    np.testing.assert_allclose(resp_np, np.array([[3.0], [4.0]]))
+    _require_jax()
+    resp_jx, used_jx = ilc_response(weights, A, backend="jax")
+    assert used_jx == "jax"
+    np.testing.assert_allclose(resp_jx, np.array([[3.0], [4.0]]), rtol=1e-12, atol=1e-12)
+
+
+def test_ilc_response_on_ilc_weights_satisfies_constraints():
+    _require_jax()
+    cov = _spd_cov(80, 5, seed=11)
+    A = _mixing(5, 2, seed=12)
+    w, _ = compute_ilc_weights_from_cov(cov, A, backend="jax")
+    resp, used = ilc_response(w, A, backend="jax")
+    assert used == "jax"
+    assert resp.shape == (80, 2)
+    np.testing.assert_allclose(resp[:, 0], 1.0, atol=1e-8)
+    np.testing.assert_allclose(resp[:, 1:], 0.0, atol=1e-8)
+
+
 def test_apply_weights_numpy_vs_jax():
     rng = np.random.default_rng(9)
     n_pix, n_freq = 1000, 6
@@ -115,11 +153,42 @@ def test_apply_weights_numpy_vs_jax():
     out_np, _ = apply_weights_to_maps(weights, maps_fp, backend="numpy")
     expected = np.sum(weights * maps_fp.T, axis=1)
     np.testing.assert_allclose(out_np, expected)
-    backends = available_backends()
-    if backends["jax"]:
-        out_jx, used = apply_weights_to_maps(weights, maps_fp, backend="jax")
-        assert used == "jax"
-        np.testing.assert_allclose(out_jx, expected, rtol=1e-12, atol=1e-12)
+    _require_jax()
+    out_jx, used = apply_weights_to_maps(weights, maps_fp, backend="jax")
+    assert used == "jax"
+    np.testing.assert_allclose(out_jx, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_apply_weights_tiny_literal():
+    # P=2, F=3 so (F,P) vs (P,F) cannot be confused. maps given as (F, P):
+    # p0: 1*10 + 2*30 + 3*50 = 220; p1: 4*20 + 5*40 + 6*60 = 640
+    weights = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    maps_fp = np.array([[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]])
+    out, _ = apply_weights_to_maps(weights, maps_fp, backend="numpy")
+    np.testing.assert_allclose(out, np.array([220.0, 640.0]))
+    _require_jax()
+    out_jx, used = apply_weights_to_maps(weights, maps_fp, backend="jax")
+    assert used == "jax"
+    np.testing.assert_allclose(out_jx, np.array([220.0, 640.0]), rtol=1e-12, atol=1e-12)
+
+
+def test_ilc_pixel_pipeline_matches_cpu_stages():
+    _require_jax()
+    n_pix, n_freq, n_comp = 128, 6, 2
+    cov = _spd_cov(n_pix, n_freq, seed=21)
+    A = _mixing(n_freq, n_comp, seed=22)
+    rng = np.random.default_rng(23)
+    maps_fp = rng.standard_normal((n_freq, n_pix))
+    w_np, _ = compute_ilc_weights_from_cov(cov, A, backend="numpy")
+    combined_np = np.sum(w_np * maps_fp.T, axis=1)
+    w, resp, combined, used = ilc_pixel_pipeline(cov, A, maps_fp, backend="jax")
+    assert used == "jax"
+    assert w.shape == (n_pix, n_freq)
+    assert resp.shape == (n_pix, n_comp)
+    np.testing.assert_allclose(w, w_np, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(resp[:, 0], 1.0, atol=1e-8)
+    np.testing.assert_allclose(resp[:, 1:], 0.0, atol=1e-8)
+    np.testing.assert_allclose(combined, combined_np, rtol=1e-9, atol=1e-9)
 
 
 def test_legacy_wavelets_helpers_still_importable():
