@@ -31,9 +31,11 @@ CONFIGS = [
 
 WORKER = r"""
 import json, sys, time, os
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "8")
-os.environ.setdefault("OMP_NUM_THREADS", "8")
-os.environ.setdefault("MKL_NUM_THREADS", "8")
+# Numba prange × OpenBLAS threads oversubscribes this host (max 128 regions).
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ.setdefault("NUMBA_NUM_THREADS", "8")
 import numpy as np
 from pyilc.ilc_linalg import compute_ilc_weights_from_cov
 
@@ -92,9 +94,10 @@ def run_backend(backend: str, cfg: dict, save_weights: bool = False, weights_pat
         "weights_path": weights_path,
     }
     env = os.environ.copy()
-    env.setdefault("OPENBLAS_NUM_THREADS", "8")
-    env.setdefault("OMP_NUM_THREADS", "8")
-    env.setdefault("MKL_NUM_THREADS", "8")
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env.setdefault("NUMBA_NUM_THREADS", "8")
     # Help CuPy find pip-installed NVIDIA CUDA libs if present
     try:
         import pathlib
@@ -116,14 +119,19 @@ def run_backend(backend: str, cfg: dict, save_weights: bool = False, weights_pat
         env=env,
         timeout=600,
     )
-    if proc.returncode != 0:
+    if proc.returncode != 0 or not proc.stdout.strip():
         return {
-            "error": proc.stderr[-2000:] if proc.stderr else f"exit {proc.returncode}",
+            "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}")[-2000:],
             "stdout": proc.stdout[-1000:] if proc.stdout else "",
         }
-    # last line is JSON
     line = proc.stdout.strip().splitlines()[-1]
-    return json.loads(line)
+    try:
+        return json.loads(line)
+    except json.JSONDecodeError:
+        return {
+            "error": f"non-JSON worker output: {line[:400]}",
+            "stderr": (proc.stderr or "")[-1000:],
+        }
 
 
 def main():

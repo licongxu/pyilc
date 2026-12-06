@@ -413,6 +413,9 @@ class ILCInfo(object):
         self.N_side = p['N_side']
         assert hp.pixelfunc.isnsideok(self.N_side, nest=True), "invalid N_side"
         self.N_pix = 12*self.N_side**2
+        if self.work_in_healpix:
+            # Pixel scale in arcmin. harmonic_ILC reads this; CAR sets it in read_geometries.
+            self.pix_size = float(np.sqrt(np.pi / (3.0 * self.N_side**2)) * (180.0 * 60.0 / np.pi))
 
         
         self.mean_by_smoothing = True
@@ -540,6 +543,21 @@ class ILCInfo(object):
                 self.ilc_backend = 'auto'
             elif p['use_gpu'].lower() in ['false', 'no', 'f', 'n']:
                 self.ilc_backend = 'numba' if self.use_numba else 'numpy'
+
+        # HEALPix SHT backend. HILC wall-clock is dominated by map2alm/alm2map,
+        # not the tiny harmonic weight solve. Default niter=3 matches healpy.
+        self.sht_backend = 'auto'
+        if 'sht_backend' in p.keys():
+            assert type(p['sht_backend']) is str
+            self.sht_backend = p['sht_backend'].strip().lower()
+            assert self.sht_backend in ['auto', 'gmaster', 'ducc0', 'healpy'], "sht_backend must be auto/gmaster/ducc0/healpy"
+        self.sht_niter = 3
+        if 'sht_niter' in p.keys():
+            self.sht_niter = int(p['sht_niter'])
+            assert self.sht_niter >= 0, "sht_niter"
+        self.sht_nthreads = 0
+        if 'sht_nthreads' in p.keys():
+            self.sht_nthreads = int(p['sht_nthreads'])
 
         # I have started saving this as hdf5 files but the old fits format functionality still exists.
         assert 'save_as' in p.keys(), "You need to specify whether to save as fits files or hdf5 files. hdf5 files are recommended, but fits files is available for back-compatibility."
@@ -818,27 +836,28 @@ class ILCInfo(object):
 
     # method for turning maps to alms
     def maps2alms(self):
-        self.alms=[]
-        for freqind,mapp in enumerate(self.maps):
+        from .sht import map2alms_info
+        self.alms = [None] * len(self.maps)
+        pending = []
+        for freqind, mapp in enumerate(self.maps):
             filename = self.output_dir + self.output_prefix + '_alm_freq'+str(freqind)+'.fits'
-            exists = os.path.isfile(filename)
-            if exists:
-                    self.alms.append(hp.fitsfunc.read_alm(filename))
+            if os.path.isfile(filename):
+                self.alms[freqind] = hp.fitsfunc.read_alm(filename)
             else:
-                self.alms.append(hp.map2alm(mapp, lmax=self.ELLMAX))
+                pending.append(freqind)
+        if pending:
+            computed = map2alms_info([self.maps[i] for i in pending], lmax=self.ELLMAX, info=self)
+            for freqind, alm in zip(pending, computed):
+                self.alms[freqind] = alm
                 if self.save_alms:
-                    hp.fitsfunc.write_alm(filename,self.alms[freqind])
+                    filename = self.output_dir + self.output_prefix + '_alm_freq'+str(freqind)+'.fits'
+                    hp.fitsfunc.write_alm(filename, self.alms[freqind])
         if self.cross_ILC:
-            self.alms_s1 = []
-            self.alms_s2 = []
-            for mapp in self.maps_s1:
-                self.alms_s1.append(hp.map2alm(mapp, lmax=self.ELLMAX))
-            for mapp in self.maps_s2:
-                self.alms_s2.append(hp.map2alm(mapp, lmax=self.ELLMAX))
+            self.alms_s1 = map2alms_info(self.maps_s1, lmax=self.ELLMAX, info=self)
+            self.alms_s2 = map2alms_info(self.maps_s2, lmax=self.ELLMAX, info=self)
     def maps_to_apply_weights2alms(self):
-        self.alms_to_apply_weights = []
-        for freqind,mapp in enumerate(self.maps_for_weights):
-                self.alms_to_apply_weights.append(hp.map2alm(mapp, lmax=self.ELLMAX))
+        from .sht import map2alms_info
+        self.alms_to_apply_weights = map2alms_info(self.maps_for_weights, lmax=self.ELLMAX, info=self)
 
     def alms2cls(self):
         self.cls = np.zeros((len(self.alms),len(self.alms),self.ELLMAX+1))

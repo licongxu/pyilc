@@ -76,7 +76,13 @@ fontProperties = {'family':'sans-serif',
 import matplotlib.pyplot as plt
 from .input import ILCInfo
 from .fg import get_mix, get_mix_bandpassed
-from .ilc_linalg import compute_ilc_weights_from_cov, env_backend_override
+from .ilc_linalg import (
+    apply_weights_to_maps,
+    compute_ilc_weights_from_pair_maps,
+    env_backend_override,
+    ilc_response,
+)
+from .sht import alm2map_info, alm2maps_info, map2alm_info
 import time
 """
 this module constructs the Wavelets class, which contains the
@@ -260,7 +266,29 @@ class Wavelets(object):
 def smooth_map_with_gaussbeam(mapp,info,FWHM):
 
     if info.work_in_healpix:
-         return hp.sphtfunc.smoothing(mapp, FWHM)
+        # healpy.smoothing is the CPU path. GMaster has no separate smooth;
+        # it is map2alm, the Gaussian beam, then alm2map. sht_backend healpy
+        # or ducc0 keeps the healpy call.
+        from .sht import alm2map, map2alm, resolve_sht_backend
+        backend = resolve_sht_backend(getattr(info, "sht_backend", "auto") or "auto")
+        if backend != "gmaster":
+            return hp.sphtfunc.smoothing(mapp, FWHM)
+        sky = np.asarray(mapp, dtype=np.float64).reshape(-1)
+        nside = hp.npix2nside(sky.size)
+        lmax = 3 * nside - 1
+        alm, used = map2alm(sky, lmax=lmax, niter=3, backend="gmaster")
+        if used != "gmaster":
+            return hp.sphtfunc.smoothing(mapp, FWHM)
+        alm = np.array(alm, dtype=np.complex128, copy=True)
+        hp.smoothalm(alm, fwhm=float(FWHM), inplace=True)
+        out, used = alm2map(alm, nside=nside, lmax=lmax, backend="gmaster")
+        if used != "gmaster":
+            return hp.sphtfunc.smoothing(mapp, FWHM)
+        bad = sky == hp.UNSEEN
+        if np.any(bad):
+            out = np.array(out, copy=True)
+            out[bad] = hp.UNSEEN
+        return out
     elif info.work_in_car:
         alms = curvedsky.map2alm(mapp,lmax=info.ELLMAX+1)
         smoothing_function= hp.gauss_beam(FWHM,lmax=info.ELLMAX+1)
@@ -516,7 +544,7 @@ class scale_info(object):
                 print("fsky at scale "+str(j)+" is "+str(np.sum(dgraded_mask)/dgraded_mask.shape[0]),flush=True)
                 assert np.sum(dgraded_mask)>0
 
-            smoothed_mask = hp.sphtfunc.smoothing(dgraded_mask,FWHM_pix[j])
+            smoothed_mask = smooth_map_with_gaussbeam(dgraded_mask, info, FWHM_pix[j])
             fskyinv = np.zeros(smoothed_mask.shape)
             fskyinv[smoothed_mask!=0] = 1.0/smoothed_mask[smoothed_mask!=0]
             fskyinv[smoothed_mask==0] = 1.0e100
@@ -599,24 +627,14 @@ class scale_info(object):
 
     def weights_from_covmat_at_scale_j(self,info,j,cov_maps_temp,A_mix,resp_tol):
         print("in get weights",self.N_side_to_use,flush=True)
-        subtract_comp = 0
         subtract_columns = []
         for ncomp in range(A_mix.shape[1]):
             if np.all(A_mix[:,ncomp]==0):
                 assert not ncomp == 0
                 subtract_columns += [ncomp]
-                subtract_comp += 1
                 
         A_mix = np.delete(A_mix,tuple(subtract_columns),axis=1)
 
-
-        if type(info.N_deproj) is int:
-            N_deproj = info.N_deproj
-        else:
-            N_deproj = info.N_deproj[j]
-        N_deproj = N_deproj - subtract_comp
-
-        N_comps = (N_deproj + 1)
         for a in range(info.N_freqs):
             if (self.freqs_to_use[j][a] == True):
                 a_min = a
@@ -636,36 +654,23 @@ class scale_info(object):
                 dgraded_mask[dgraded_mask!=0]=1
                 assert np.sum(dgraded_mask)>0
             dgraded_mask = dgraded_mask.astype(bool)
-            len_unmasked_pix = np.sum(dgraded_mask)
             apply_mask = True
             print("did all the mask stuff in",time.time()-t1,flush=True)
         else:
-            if info.work_in_healpix:
-                len_unmasked_pix = self.N_pix_to_use[j]
-            elif info.work_in_car:
-                #print("j",j,info.geom_to_use[j])
-                len_unmasked_pix = np.prod(self.geom_to_use[j][0])
             apply_mask = False
 
-        covmat_temp_sliced = np.zeros((int(self.N_freqs_to_use[j]),int(self.N_freqs_to_use[j]), len_unmasked_pix))
-        count=0
+        nF = int(self.N_freqs_to_use[j])
+        pair_maps = []
+        count = 0
         for a in range(np.sum(self.freqs_to_use[j])):
             for b in range(a, np.sum(self.freqs_to_use[j])):
-              #  if (self.freqs_to_use[j][a] == True) and (self.freqs_to_use[j][b] == True):
                     # cov_maps_temp is in order 00, 01, 02, ..., 0(N_freqs_to_use[j]-1), 11, 12, ..., 1(N_freqs_to_use[j]-1), 22, 23, ...
                     if apply_mask:
-                        covmat_temp_sliced[a,b] = cov_maps_temp[count][dgraded_mask] #by construction we're going through inv_cov_maps_temp in the same order as it was populated when computed (see below)
+                        pair_maps.append(cov_maps_temp[count][dgraded_mask])
                     else:
-                        covmat_temp_sliced[a,b] = cov_maps_temp[count].flatten()
-                    if a != b:
-                        covmat_temp_sliced[b,a] = covmat_temp_sliced[a,b].flatten() #symmetrize
-                    count+=1
+                        pair_maps.append(np.asarray(cov_maps_temp[count]).reshape(-1))
+                    count += 1
         print("we have covmat",flush=True)
-        # covmat_temp_sliced is (F, F, P); ILC linalg expects (P, F, F).
-        # Keep the historical transpose order (2,1,0) for bit-level continuity with the
-        # pre-GPU code path (C is symmetric after a/b fill, so this matches (2,0,1)).
-        covmat_temp_transpose = np.transpose(covmat_temp_sliced, (2, 1, 0))
-        del(covmat_temp_sliced)
 
         # Resolve compute backend: GPU (jax/cupy) when requested/available, else numba/numpy.
         # Priority: PYILC_BACKEND env > info.ilc_backend (YAML) > auto.
@@ -677,10 +682,11 @@ class scale_info(object):
         t1 = time.time()
         ### construct the matrix Q_{alpha beta} defined in Eq. 30 of McCarthy & Hill 2023
         ### for each pixel at this wavelet scale and evaluate Eq. 29 to get weights ###
-        weights_sliced, backend_used = compute_ilc_weights_from_cov(
-            covmat_temp_transpose, A_mix, backend=backend
+        # JAX unpacks packed pairs to (P, F, F) on device; CPU unpacks without an extra transpose-copy.
+        weights_sliced, backend_used = compute_ilc_weights_from_pair_maps(
+            pair_maps, nF, A_mix, backend=backend
         )
-        del(covmat_temp_transpose)
+        del pair_maps
         if info.print_timing:
             print(
                 "got weights in",
@@ -693,17 +699,14 @@ class scale_info(object):
             )
 
         t1=time.time()
-        # response verification
-        response = np.einsum('pi,ia->ap', weights_sliced, A_mix) #dimensions N_comps x N_pix_to_use[j]
-        optimal_response_preserved_comp = np.ones(len_unmasked_pix)#preserved component, want response=1
-        optimal_response_deproj_comp = np.zeros((N_comps-1, len_unmasked_pix)) #deprojected components, want response=0
-
-        if not (np.absolute(response[0,]-optimal_response_preserved_comp) < resp_tol).all():
-            print(f'preserved component response failed at wavelet scale {j}',str(np.max(np.absolute(response[0,]-optimal_response_preserved_comp)))+'>'+str(resp_tol),flush=True)
+        # response verification on GPU when the weight backend is GPU (w @ A)
+        response, _ = ilc_response(weights_sliced, A_mix, backend=backend)
+        if not (np.absolute(response[:, 0] - 1.0) < resp_tol).all():
+            print(f'preserved component response failed at wavelet scale {j}',str(np.max(np.absolute(response[:, 0] - 1.0)))+'>'+str(resp_tol),flush=True)
             quit()
-        if response.shape[0]>1:
-            if not (np.absolute(response[1:,]-optimal_response_deproj_comp) < resp_tol).all():
-                print(f'deprojected component response failed at wavelet scale {j}',str(np.max(np.absolute(response[1:,]-optimal_response_deproj_comp) ))+'>'+str(resp_tol),flush=True)
+        if response.shape[1] > 1:
+            if not (np.absolute(response[:, 1:]) < resp_tol).all():
+                print(f'deprojected component response failed at wavelet scale {j}',str(np.max(np.absolute(response[:, 1:])))+'>'+str(resp_tol),flush=True)
                 quit()
         if info.print_timing:
             print("done response verification in",time.time()-t1,flush=True)
@@ -1197,11 +1200,10 @@ class scale_info(object):
         ##########################
         # apply these ILC weights to the needlet coefficient maps to get the per-needlet-scale ILC maps
         t1=time.time()
-        if info.work_in_healpix:
-            ILC_map_temp = np.zeros(int(self.N_pix_to_use[j]))
-        elif info.work_in_car:
-            ILC_map_temp = enmap.zeros(self.geom_to_use[j][0],wcs=self.geom_to_use[j][1])
-        count=0
+        backend = env_backend_override()
+        if backend is None:
+            backend = getattr(info, "ilc_backend", None) or "auto"
+        maps_list = []
         for a in range(info.N_freqs):
             if (self.freqs_to_use[j][a] == True):
                 if not info.apply_weights_to_other_maps:
@@ -1220,20 +1222,48 @@ class scale_info(object):
                          dgraded_mask[dgraded_mask!=0]=1
                          print("fsky at scale "+str(j)+" is "+str(np.sum(dgraded_mask)/dgraded_mask.shape[0]),flush=True)
                     assert np.sum(dgraded_mask)>0
-                    fsky = hp.smoothing(dgraded_mask,self.FWHM_pix[j])
+                    fsky = smooth_map_with_gaussbeam(dgraded_mask, info, self.FWHM_pix[j])
                     fsky[fsky==0] = 1e-100
-                    wavelet_coeff_map_minus_smoothed = wavelet_coeff_map - hp.smoothing(dgraded_mask * wavelet_coeff_map,self.FWHM_pix[j])/fsky
-                    ILC_map_temp += weights[:,count] * (wavelet_coeff_map_minus_smoothed)
-                else:
-                    if info.work_in_car:
-                        ILC_map_temp += weights[:,:,count] * wavelet_coeff_map
-                    elif info.work_in_healpix:
-                        ILC_map_temp += weights[:,count] * wavelet_coeff_map
-                count+=1
+                    wavelet_coeff_map = wavelet_coeff_map - smooth_map_with_gaussbeam(dgraded_mask * wavelet_coeff_map, info, self.FWHM_pix[j]) / fsky
+                maps_list.append(np.asarray(wavelet_coeff_map, dtype=np.float64).reshape(-1))
+        maps_fp = np.stack(maps_list, axis=0)
+        if info.work_in_car:
+            n_freq_used = maps_fp.shape[0]
+            w_flat = np.asarray(weights, dtype=np.float64).reshape(-1, n_freq_used)
+            combined, _ = apply_weights_to_maps(w_flat, maps_fp, backend=backend)
+            ILC_map_temp = enmap.zeros(self.geom_to_use[j][0], wcs=self.geom_to_use[j][1])
+            ILC_map_temp[:] = combined.reshape(ILC_map_temp.shape)
+        else:
+            ILC_map_temp, _ = apply_weights_to_maps(weights, maps_fp, backend=backend)
         if info.print_timing:
             print("finished summing at scale",j,time.time()-t1,flush=True)
         return ILC_map_temp
 
+
+
+def _healpix_scale_maps(inp_map_alm, wv, taper_func, beam_fac, which, nside_to_use, info):
+    """Synthesize the requested needlet scales, pairing maps that share an nside.
+
+    Two syntheses on one geometry share the difference-form march, so the GPU
+    does the second map as extra arithmetic on the same row.
+    """
+    groups = {}
+    order = []
+    for j in range(wv.N_scales):
+        if which[j] != True:
+            continue
+        order.append(j)
+        ns = int(nside_to_use[j])
+        groups.setdefault(ns, []).append(j)
+    by_scale = {}
+    for ns, scales in groups.items():
+        alms = [
+            hp.almxfl(inp_map_alm, (wv.filters[j]) * taper_func * beam_fac) for j in scales
+        ]
+        maps = alm2maps_info(alms, nside=ns, lmax=wv.ELLMAX, info=info)
+        for j, mapp in zip(scales, maps):
+            by_scale[j] = mapp
+    return [by_scale[j] for j in order]
 
 
 # apply wavelet transform (i.e., filters) to a map
@@ -1267,7 +1297,7 @@ def waveletize(inp_map=None, wv=None, rebeam=False, inp_beam=None, new_beam=None
         taper_func = np.ones(wv.ELLMAX+1,dtype=float)
     # convert map to alm, apply wavelet filters (and taper and rebeam)
     if info.work_in_healpix:
-        inp_map_alm = hp.map2alm(inp_map, lmax=wv.ELLMAX)
+        inp_map_alm = map2alm_info(inp_map, lmax=wv.ELLMAX, info=info)
     elif info.work_in_car:
         inp_map_alm = curvedsky.map2alm(inp_map, lmax=wv.ELLMAX)
 
@@ -1279,25 +1309,30 @@ def waveletize(inp_map=None, wv=None, rebeam=False, inp_beam=None, new_beam=None
         elif info.work_in_car:
             assert len(geom_to_use) == wv.N_scales, "N_side_to_use has wrong shape"
 
-        for j in range(wv.N_scales):
-            t1aa=time.time()
-           # assert N_side_to_use[j] <= N_side_inp, "N_side_to_use > N_side_inp"
-            if wv_filts_to_use[j] == True:
-                if info.work_in_healpix:
-
-                    wv_maps.append( hp.alm2map( hp.almxfl( inp_map_alm, (wv.filters[j])*taper_func*beam_fac), nside=N_side_to_use[j]) )
-                elif info.work_in_car:
+        if info.work_in_healpix:
+            wv_maps.extend(_healpix_scale_maps(
+                inp_map_alm, wv, taper_func, beam_fac, wv_filts_to_use, N_side_to_use, info))
+        else:
+            for j in range(wv.N_scales):
+                if wv_filts_to_use[j] == True:
                     mapp = enmap.zeros(geom_to_use[j][0],geom_to_use[j][1])
                     wv_maps.append( curvedsky.alm2map( curvedsky.almxfl( inp_map_alm, (wv.filters[j])*taper_func*beam_fac), mapp) )
 
     else:
         assert len(N_side_to_use) == wv.N_scales, "N_side_to_use has wrong shape"
-        for j in range(wv.N_scales):
-           # assert N_side_to_use[j] <= N_side_inp, "N_side_to_use > N_side_inp"
-            t1=time.time()
-            wv_maps.append( hp.alm2map( hp.almxfl( inp_map_alm, (wv.filters[j])*taper_func*beam_fac), nside=N_side_to_use[j]) )
+        if info.work_in_healpix:
+            t1 = time.time()
+            which = np.ones(wv.N_scales, dtype=bool)
+            wv_maps.extend(_healpix_scale_maps(
+                inp_map_alm, wv, taper_func, beam_fac, which, N_side_to_use, info))
             if info.print_timing:
-                print("did scale",j,"in",time.time()-t1)
+                print("did", wv.N_scales, "scales in", time.time() - t1)
+        else:
+            for j in range(wv.N_scales):
+                t1=time.time()
+                wv_maps.append( alm2map_info( hp.almxfl( inp_map_alm, (wv.filters[j])*taper_func*beam_fac), nside=N_side_to_use[j], lmax=wv.ELLMAX, info=info) )
+                if info.print_timing:
+                    print("did scale",j,"in",time.time()-t1)
     # return maps of wavelet coefficients (i.e., filtered maps) -- N.B. each one can have a different N_side
     return wv_maps
 
@@ -1328,7 +1363,7 @@ def find_nth_wavelet_coefficient(scale,inp_map=None,inp_map_alm=None, wv=None, r
         taper_func = np.ones(wv.ELLMAX+1,dtype=float)
     # convert map to alm, apply wavelet filters (and taper and rebeam)
     if inp_map_alm is not None:
-        inp_map_alm = hp.map2alm(inp_map, lmax=wv.ELLMAX)
+        inp_map_alm = map2alm_info(inp_map, lmax=wv.ELLMAX)
     wv_maps = []
     if wv_filts_to_use is not None: #allow user to only output maps for some of the filter scales
         assert len(wv_filts_to_use) == wv.N_scales, "wv_filts_to_use has wrong shape"
@@ -1336,19 +1371,19 @@ def find_nth_wavelet_coefficient(scale,inp_map=None,inp_map_alm=None, wv=None, r
         for j in [scale]:
             assert N_side_to_use[j] <= N_side_inp, "N_side_to_use > N_side_inp"
             if wv_filts_to_use[j] == True:
-                wv_maps.append( hp.alm2map( hp.almxfl( inp_map_alm, (wv.filters[j])*taper_func*beam_fac), nside=N_side_to_use[j]) )
+                wv_maps.append( alm2map_info( hp.almxfl( inp_map_alm, (wv.filters[j])*taper_func*beam_fac), nside=N_side_to_use[j], lmax=wv.ELLMAX) )
     else:
         assert len(N_side_to_use) == wv.N_scales, "N_side_to_use has wrong shape"
         for j in [scale]:
             assert N_side_to_use[j] <= N_side_inp, "N_side_to_use > N_side_inp"
-            wv_maps.append( hp.alm2map( hp.almxfl( inp_map_alm, (wv.filters[j])*taper_func*beam_fac), nside=N_side_to_use[j]) )
+            wv_maps.append( alm2map_info( hp.almxfl( inp_map_alm, (wv.filters[j])*taper_func*beam_fac), nside=N_side_to_use[j], lmax=wv.ELLMAX) )
     # return maps of wavelet coefficients (i.e., filtered maps) -- N.B. each one can have a different N_side
     return wv_maps[0]
 
 # synthesize map from wavelet coefficients
 # (N.B. power will be lost near ELLMAX if a taper has been applied in waveletize)
 # note that you will get nonsense if different wavelets are used here than in waveletize (obviously)
-def synthesize(wv_maps=None, wv=None, N_side_out=None,geom_out=None):
+def synthesize(wv_maps=None, wv=None, N_side_out=None,geom_out=None, info=None):
     assert wv is not None, "wavelets not defined"
 #    assert type(wv) is Wavelets, "Wavelets TypeError"
     assert (N_side_out is not None ) ^ (geom_out is not None), "exactly one of N_side_out or geom_out must be specified"
@@ -1367,28 +1402,38 @@ def synthesize(wv_maps=None, wv=None, N_side_out=None,geom_out=None):
         work_in_healpix = False
         work_in_car = True
 
+    filtered = []
     for j in range(wv.N_scales):
         N_pix_temp = len(wv_maps[j])
         if work_in_healpix:
             N_side_temp = hp.npix2nside(N_pix_temp)
-            temp_alm = hp.map2alm(wv_maps[j], lmax=np.amin(np.array([wv.ELLMAX, 3*N_side_temp-1])))
+            temp_alm = map2alm_info(wv_maps[j], lmax=int(np.amin(np.array([wv.ELLMAX, 3*N_side_temp-1]))), info=info)
         elif work_in_car:
             temp_alm = curvedsky.map2alm(wv_maps[j], lmax=wv.ELLMAX)
         if work_in_healpix:
             if (3*N_side_temp-1 < wv.ELLMAX):
                 temp_alm_filt = hp.almxfl(temp_alm, (wv.filters[j])[:3*N_side_temp])
-             
-
             else:
                 temp_alm_filt = hp.almxfl(temp_alm, wv.filters[j])
+            filtered.append(temp_alm_filt)
         elif work_in_car:
-                temp_alm_filt = curvedsky.almxfl(temp_alm, wv.filters[j])
-
-        if work_in_healpix:
-            out_map += hp.alm2map(temp_alm_filt, nside=N_side_out)
-        elif work_in_car:
+            temp_alm_filt = curvedsky.almxfl(temp_alm, wv.filters[j])
             tmap = enmap.zeros(out_map.shape,wcs=out_map.wcs)
             out_map += curvedsky.alm2map(temp_alm_filt, tmap)
+
+    if work_in_healpix:
+        # A coarse scale is analyzed only up to lmax = 3*nside-1, so its alm is
+        # shorter than the output band. Synthesize at that alm's own lmax, as
+        # healpy does when lmax is omitted. The output lmax makes GMaster reject
+        # the length and makes ducc0 read the short vector as a longer alm.
+        groups = {}
+        for alm in filtered:
+            row = np.asarray(alm)
+            groups.setdefault(int(row.shape[-1]), []).append(row)
+        for nalm, alms in groups.items():
+            lmax = int(hp.Alm.getlmax(nalm))
+            for mapp in alm2maps_info(alms, nside=N_side_out, lmax=lmax, info=info):
+                out_map += mapp
 
     return out_map
 
@@ -1654,9 +1699,9 @@ def wavelet_ILC(wv=None, info=None,  resp_tol=1.e-3, map_images=False,return_ILC
     # synthesize the per-needlet-scale ILC maps into the final combined ILC map (apply each needlet filter again and add them all together -- have to upgrade to all match the same Nside -- done in synthesize)
     print("synthesizing the full ILC map",flush=True)
     if info.work_in_healpix:
-        ILC_map = synthesize(wv_maps=ILC_maps_per_scale, wv=wv, N_side_out=info.N_side,)
+        ILC_map = synthesize(wv_maps=ILC_maps_per_scale, wv=wv, N_side_out=info.N_side, info=info)
     elif info.work_in_car:
-        ILC_map = synthesize(wv_maps=ILC_maps_per_scale, wv=wv, geom_out=info.geometries[-1],)
+        ILC_map = synthesize(wv_maps=ILC_maps_per_scale, wv=wv, geom_out=info.geometries[-1], info=info)
     # save the final ILC map
     ILC_map_filename = _ILC_map_filename(info)
     print("done! saving the map as",ILC_map_filename,flush=True)
@@ -1738,9 +1783,6 @@ def harmonic_ILC(wv=None, info=None, resp_tol=1.e-3, map_images=False):
         if pix_size_to_use[i] > info.pix_size:
             pix_size_to_use[i] = info.pix_size
     N_pix_to_use = 12*(N_side_to_use)**2
-    ##########################
-    self.ell_F = ell_F
-    ##########################
     # criterion to determine the real-space gaussian FWHM used in wavelet ILC
     # based on ILC bias mode-counting
     ell, filts = wv.TopHatHarmonic(info.ellbins)
@@ -1750,7 +1792,7 @@ def harmonic_ILC(wv=None, info=None, resp_tol=1.e-3, map_images=False):
     # TODO -- memory management could probably be improved here (reduce file I/O overhead, reduce number of smoothing operations, etc...)
     ILC_maps_per_scale = []
     ILC_alms_per_scale = []
-    ILC_alms = np.zeros(int(hp.sphtfunc.Alm.getsize(wv.ELLMAX)),dtype=np.complex_)
+    ILC_alms = np.zeros(int(hp.sphtfunc.Alm.getsize(wv.ELLMAX)),dtype=np.complex128)
     ILC_filters = []
     for a in range(info.N_freqs):
         ILC_filters.append(np.zeros(wv.ELLMAX+1))
@@ -1949,14 +1991,14 @@ def harmonic_ILC(wv=None, info=None, resp_tol=1.e-3, map_images=False):
         #ILC_alms_per_scale.append(ILC_alm_temp)
     ##########################
     # synthesize the per-needlet-scale ILC maps into the final combined ILC map (apply each needlet filter again and add them all together -- have to upgrade to all match the same Nside -- done in synthesize)
-    ILC_alm = np.zeros(int(hp.sphtfunc.Alm.getsize(wv.ELLMAX)),dtype=np.complex_)
+    ILC_alm = np.zeros(int(hp.sphtfunc.Alm.getsize(wv.ELLMAX)),dtype=np.complex128)
     for a in range(info.N_freqs):
         if not info.apply_weights_to_other_maps:
             wavelet_coeff_alm = info.alms[a]
         else: 
             wavelet_coeff_alm = info.alms_to_apply_weights[a]
         ILC_alm += hp.almxfl(wavelet_coeff_alm ,ILC_filters[a])
-    ILC_map = hp.alm2map(ILC_alm,nside=info.N_side)
+    ILC_map = alm2map_info(ILC_alm, nside=info.N_side, lmax=wv.ELLMAX, info=info)
     #ILC_map = synthesize(wv_maps=ILC_maps_per_scale, wv=wv, N_side_out=info.N_side)
     # save the final ILC map
     ILC_map_filename = info.output_dir+info.output_prefix+'needletILCmap'+'_component_'+info.ILC_preserved_comp+'_crossILC'*info.cross_ILC+info.output_suffix+'.fits'

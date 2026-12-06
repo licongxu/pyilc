@@ -54,6 +54,22 @@ def _cupy_available() -> bool:
         return False
 
 
+def _torch_available() -> bool:
+    try:
+        import torch  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _torch_has_gpu() -> bool:
+    try:
+        import torch
+        return torch.cuda.is_available() and torch.cuda.device_count() > 0
+    except Exception:
+        return False
+
+
 def resolve_backend(backend: str = "auto") -> str:
     """Resolve a user backend request to a concrete backend name."""
     backend = (backend or "auto").lower().strip()
@@ -73,6 +89,10 @@ def resolve_backend(backend: str = "auto") -> str:
         if not _jax_available():
             raise ImportError("backend='jax' requested but jax is not importable")
         chosen = "jax"
+    elif backend == "torch":
+        if not _torch_available():
+            raise ImportError("backend='torch' requested but torch is not importable")
+        chosen = "torch"
     elif backend == "cupy":
         if not _cupy_available():
             raise ImportError(
@@ -88,7 +108,7 @@ def resolve_backend(backend: str = "auto") -> str:
     else:
         raise ValueError(
             f"Unknown backend {backend!r}; choose from "
-            "'auto', 'numpy', 'numba', 'jax', 'cupy'"
+            "'auto', 'numpy', 'numba', 'jax', 'cupy', 'torch'"
         )
 
     _BACKEND_CACHE[backend] = chosen
@@ -102,6 +122,8 @@ def available_backends() -> dict:
         "numba": False,
         "jax": False,
         "jax_gpu": False,
+        "torch": False,
+        "torch_gpu": False,
         "cupy": False,
         "auto": None,
     }
@@ -112,9 +134,70 @@ def available_backends() -> dict:
         pass
     info["jax"] = _jax_available()
     info["jax_gpu"] = _jax_has_gpu() if info["jax"] else False
+    info["torch"] = _torch_available()
+    info["torch_gpu"] = _torch_has_gpu() if info["torch"] else False
     info["cupy"] = _cupy_available()
     info["auto"] = resolve_backend("auto")
     return info
+
+
+# ---------------------------------------------------------------------------
+# Covariance assembly: frequency-pair maps → solver layout (P, F, F)
+# ---------------------------------------------------------------------------
+
+def pair_index_matrix(n_freq: int) -> np.ndarray:
+    """Integer gather index mapping packed upper-tri pairs to a symmetric (F, F)."""
+    idx = np.empty((n_freq, n_freq), dtype=np.intp)
+    k = 0
+    for a in range(n_freq):
+        for b in range(a, n_freq):
+            idx[a, b] = k
+            idx[b, a] = k
+            k += 1
+    return idx
+
+
+def assemble_cov_from_pair_maps(pair_maps, n_freq: int) -> np.ndarray:
+    """
+    Build per-pixel covariances in the ``(P, F, F)`` solver layout.
+
+    ``pair_maps`` is the upper-triangular stack used by
+    ``wavelets.weights_from_covmat_at_scale_j``: length ``F*(F+1)/2``,
+    order ``(00, 01, …, 0F-1, 11, …, FF)``, each entry shape ``(P,)``.
+
+    Fills ``(P, F, F)`` directly (no ``(F, F, P)`` allocation and no host
+    transpose-copy).
+    """
+    n_pairs = n_freq * (n_freq + 1) // 2
+    if len(pair_maps) != n_pairs:
+        raise ValueError(
+            f"expected {n_pairs} pair maps for n_freq={n_freq}, got {len(pair_maps)}"
+        )
+    packed = _stack_pair_maps(pair_maps)
+    return packed[:, pair_index_matrix(n_freq)]
+
+
+def _stack_pair_maps(pair_maps) -> np.ndarray:
+    return np.stack(
+        [np.asarray(p, dtype=np.float64).reshape(-1) for p in pair_maps],
+        axis=1,
+    )
+
+
+def _maps_as_pf(weights: np.ndarray, maps: np.ndarray) -> np.ndarray:
+    """Accept maps as (F, P) or (P, F); return (P, F)."""
+    return _maps_as_pf_shapes(weights.shape[0], weights.shape[1], maps)
+
+
+def _maps_as_pf_shapes(n_pix: int, n_freq: int, maps: np.ndarray) -> np.ndarray:
+    maps = np.asarray(maps, dtype=np.float64)
+    if maps.shape == (n_freq, n_pix):
+        return np.ascontiguousarray(maps.T)
+    if maps.shape == (n_pix, n_freq):
+        return maps
+    raise ValueError(
+        f"maps shape {maps.shape} incompatible with weights {(n_pix, n_freq)}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -252,47 +335,180 @@ def _weights_numba(cov: np.ndarray, A_mix: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# JAX GPU/CPU path
+# JAX GPU/CPU path (JIT, batched matmul, closed-form Q, fused pipeline)
 # ---------------------------------------------------------------------------
 
-def _weights_jax(cov: np.ndarray, A_mix: np.ndarray) -> np.ndarray:
+_JAX_KERNELS = None
+_DEFAULT_CHUNK = 524288
+
+
+def _get_jax_kernels():
+    global _JAX_KERNELS
+    if _JAX_KERNELS is not None:
+        return _JAX_KERNELS
+
     import jax
     import jax.numpy as jnp
 
-    # Prefer float64 for numerical parity with CPU path
     try:
         jax.config.update("jax_enable_x64", True)
     except Exception:
         pass
 
-    cov_j = jnp.asarray(np.asarray(cov, dtype=np.float64))
+    def _weights_body(cov, A):
+        # cov: (P, F, F), A: (F, C)
+        # C Y = A -> Y: (P, F, C); Q = A^T Y: (P, C, C)
+        Y = jnp.linalg.solve(cov, A)
+        Q = jnp.matmul(jnp.swapaxes(A, 0, 1), Y)
+        C = A.shape[1]
+        if C == 1:
+            q = Q[:, 0, 0]
+            w = Y[:, :, 0] / q[:, None]
+        elif C == 2:
+            q00 = Q[:, 0, 0]
+            q01 = Q[:, 0, 1]
+            q11 = Q[:, 1, 1]
+            det = q00 * q11 - q01 * q01
+            v0 = q11 / det
+            v1 = -q01 / det
+            w = Y[:, :, 0] * v0[:, None] + Y[:, :, 1] * v1[:, None]
+        elif C == 3:
+            q00, q01, q02 = Q[:, 0, 0], Q[:, 0, 1], Q[:, 0, 2]
+            q11, q12, q22 = Q[:, 1, 1], Q[:, 1, 2], Q[:, 2, 2]
+            c0 = q11 * q22 - q12 * q12
+            c1 = q02 * q12 - q01 * q22
+            c2 = q01 * q12 - q02 * q11
+            det = q00 * c0 + q01 * c1 + q02 * c2
+            v = jnp.stack([c0, c1, c2], axis=-1) / det[:, None]
+            w = jnp.matmul(Y, v[..., None])[..., 0]
+        else:
+            e0 = jnp.zeros((C, 1), dtype=A.dtype).at[0, 0].set(1.0)
+            v = jnp.linalg.solve(Q, e0)
+            w = jnp.matmul(Y, v)[..., 0]
+        return w
+
+    @jax.jit
+    def weights_kernel(cov, A):
+        return _weights_body(cov, A)
+
+    @jax.jit
+    def response_kernel(w, A):
+        return jnp.matmul(w, A)
+
+    @jax.jit
+    def apply_kernel(w, maps_pf):
+        # batched (P,1,F) @ (P,F,1) -> (P,)
+        return jnp.matmul(w[:, None, :], maps_pf[:, :, None])[:, 0, 0]
+
+    @jax.jit
+    def pipeline_kernel(cov, A, maps_pf):
+        w = _weights_body(cov, A)
+        resp = jnp.matmul(w, A)
+        combined = jnp.matmul(w[:, None, :], maps_pf[:, :, None])[:, 0, 0]
+        return w, resp, combined
+
+    @jax.jit
+    def packed_weights_kernel(packed, A, idx):
+        cov = packed[:, idx]
+        return _weights_body(cov, A)
+
+    @jax.jit
+    def packed_pipeline_kernel(packed, A, maps_pf, idx):
+        cov = packed[:, idx]
+        w = _weights_body(cov, A)
+        resp = jnp.matmul(w, A)
+        combined = jnp.matmul(w[:, None, :], maps_pf[:, :, None])[:, 0, 0]
+        return w, resp, combined
+
+    _JAX_KERNELS = {
+        "weights": weights_kernel,
+        "response": response_kernel,
+        "apply": apply_kernel,
+        "pipeline": pipeline_kernel,
+        "packed_weights": packed_weights_kernel,
+        "packed_pipeline": packed_pipeline_kernel,
+    }
+    return _JAX_KERNELS
+
+
+def _jax_for_chunks(n_pix, chunk_size, dispatch, write):
+    """Run one pixel-chunk at a time so peak VRAM stays at a single chunk."""
+    for start in range(0, n_pix, chunk_size):
+        end = min(start + chunk_size, n_pix)
+        write(start, end, dispatch(start, end))
+
+
+def _weights_jax(cov: np.ndarray, A_mix: np.ndarray, chunk_size: int = _DEFAULT_CHUNK) -> np.ndarray:
+    import jax.numpy as jnp
+
+    kernel = _get_jax_kernels()["weights"]
+    cov = np.asarray(cov, dtype=np.float64)
     A_j = jnp.asarray(np.asarray(A_mix, dtype=np.float64))
-    n_pix = cov_j.shape[0]
-    n_comp = int(A_j.shape[1])
+    n_pix = cov.shape[0]
+    n_freq = A_mix.shape[0]
 
-    rhs = jnp.broadcast_to(A_j, (n_pix,) + A_j.shape)
-    tmp1 = jnp.linalg.solve(cov_j, rhs)
-    tmp1 = jnp.transpose(tmp1)  # (C, F, P)
-    Qab_pix = jnp.einsum("ajp,bj->abp", tmp1, jnp.transpose(A_j))
+    if n_pix <= chunk_size:
+        w = kernel(jnp.asarray(cov), A_j)
+        return np.asarray(w, dtype=np.float64)
 
-    if n_comp == 1:
-        tempvec = jnp.ones((1, n_pix), dtype=cov_j.dtype)
-    else:
-        rows = []
-        for a in range(n_comp):
-            QSa = jnp.delete(jnp.delete(Qab_pix, a, axis=0), 0, axis=1)
-            det = jnp.linalg.det(jnp.transpose(QSa, (2, 0, 1)))
-            rows.append(((-1.0) ** float(a)) * det)
-        tempvec = jnp.stack(rows, axis=0)
+    out = np.empty((n_pix, n_freq), dtype=np.float64)
 
-    tmp2 = jnp.einsum("ia,ap->ip", A_j, tempvec)
-    tmp3 = jnp.linalg.solve(cov_j, jnp.transpose(tmp2)[..., None])[..., 0]
-    tmp3 = jnp.transpose(tmp3)
-    detQ = jnp.linalg.det(jnp.transpose(Qab_pix, (2, 0, 1)))
-    weights = (1.0 / detQ)[:, None] * jnp.transpose(tmp3)
-    # Block until ready and return host numpy
-    weights = np.asarray(weights.block_until_ready())
-    return weights
+    def dispatch(start, end):
+        return kernel(jnp.asarray(cov[start:end]), A_j)
+
+    def write(start, end, w_chunk):
+        out[start:end] = np.asarray(w_chunk, dtype=np.float64)
+
+    _jax_for_chunks(n_pix, chunk_size, dispatch, write)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# PyTorch GPU/CPU path
+# ---------------------------------------------------------------------------
+
+def _weights_torch(cov: np.ndarray, A_mix: np.ndarray, chunk_size: int = 524288) -> np.ndarray:
+    import torch
+
+    cov = np.asarray(cov, dtype=np.float64)
+    A = np.asarray(A_mix, dtype=np.float64)
+    n_pix = cov.shape[0]
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    A_t = torch.as_tensor(A, device=device, dtype=torch.float64)
+    C = A.shape[1]
+
+    def _solve_chunk(cov_sub):
+        cov_t = torch.as_tensor(cov_sub, device=device, dtype=torch.float64)
+        Y = torch.linalg.solve(cov_t, A_t)
+        Q = torch.matmul(A_t.transpose(0, 1), Y)
+        if C == 1:
+            q = Q[:, 0, 0]
+            w = Y[:, :, 0] / q.unsqueeze(-1)
+        elif C == 2:
+            q00 = Q[:, 0, 0]
+            q01 = Q[:, 0, 1]
+            q11 = Q[:, 1, 1]
+            det = q00 * q11 - q01 * q01
+            v0 = q11 / det
+            v1 = -q01 / det
+            w = Y[:, :, 0] * v0.unsqueeze(-1) + Y[:, :, 1] * v1.unsqueeze(-1)
+        else:
+            e0 = torch.zeros((C, 1), dtype=torch.float64, device=device)
+            e0[0, 0] = 1.0
+            v = torch.linalg.solve(Q, e0)
+            w = torch.matmul(Y, v).squeeze(-1)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        return w.cpu().numpy()
+
+    if n_pix <= chunk_size:
+        return _solve_chunk(cov)
+
+    out = np.empty((n_pix, A.shape[0]), dtype=np.float64)
+    for start in range(0, n_pix, chunk_size):
+        end = min(start + chunk_size, n_pix)
+        out[start:end] = _solve_chunk(cov[start:end])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +562,7 @@ def compute_ilc_weights_from_cov(
     ----------
     cov : array, shape (N_pix, N_freq, N_freq)
     A_mix : array, shape (N_freq, N_comp)
-    backend : {'auto', 'numpy', 'numba', 'jax', 'cupy'}
+    backend : {'auto', 'numpy', 'numba', 'jax', 'cupy', 'torch'}
 
     Returns
     -------
@@ -360,11 +576,100 @@ def compute_ilc_weights_from_cov(
         w = _weights_numba(cov, A_mix)
     elif chosen == "jax":
         w = _weights_jax(cov, A_mix)
+    elif chosen == "torch":
+        w = _weights_torch(cov, A_mix)
     elif chosen == "cupy":
         w = _weights_cupy(cov, A_mix)
     else:
         raise RuntimeError(f"unhandled backend {chosen}")
     return np.asarray(w, dtype=np.float64), chosen
+
+
+def compute_ilc_weights_from_pair_maps(
+    pair_maps,
+    n_freq: int,
+    A_mix: np.ndarray,
+    backend: str = "auto",
+    chunk_size: int = _DEFAULT_CHUNK,
+) -> Tuple[np.ndarray, str]:
+    """
+    Constrained ILC weights from frequency-pair maps (wavelets layout).
+
+    On JAX, unpacks the packed upper triangle to ``(P, F, F)`` on device
+    (no host ``(P, F, F)`` copy). Other backends unpack on host then solve.
+    """
+    n_pairs = n_freq * (n_freq + 1) // 2
+    if len(pair_maps) != n_pairs:
+        raise ValueError(
+            f"expected {n_pairs} pair maps for n_freq={n_freq}, got {len(pair_maps)}"
+        )
+    packed = np.ascontiguousarray(_stack_pair_maps(pair_maps))
+    A_mix = np.asarray(A_mix, dtype=np.float64)
+    chosen = resolve_backend(backend)
+    if chosen == "jax":
+        import jax.numpy as jnp
+
+        kernel = _get_jax_kernels()["packed_weights"]
+        idx = jnp.asarray(pair_index_matrix(n_freq))
+        A_j = jnp.asarray(A_mix)
+        n_pix = packed.shape[0]
+        n_f = A_mix.shape[0]
+        if n_pix <= chunk_size:
+            w = kernel(jnp.asarray(packed), A_j, idx)
+            return np.asarray(w, dtype=np.float64), chosen
+        out = np.empty((n_pix, n_f), dtype=np.float64)
+
+        def dispatch(start, end):
+            return kernel(jnp.asarray(packed[start:end]), A_j, idx)
+
+        def write(start, end, w_chunk):
+            out[start:end] = np.asarray(w_chunk, dtype=np.float64)
+
+        _jax_for_chunks(n_pix, chunk_size, dispatch, write)
+        return out, chosen
+    cov = packed[:, pair_index_matrix(n_freq)]
+    return compute_ilc_weights_from_cov(cov, A_mix, backend=chosen)
+
+
+def ilc_response(
+    weights: np.ndarray,
+    A_mix: np.ndarray,
+    backend: str = "auto",
+) -> Tuple[np.ndarray, str]:
+    """
+    Constraint response ``w A`` with shape ``(N_pix, N_comp)``.
+
+    Column 0 is the preserved-component response (should be 1); remaining
+    columns are deprojected-component responses (should be 0).
+    """
+    weights = np.asarray(weights, dtype=np.float64)
+    A_mix = np.asarray(A_mix, dtype=np.float64)
+    chosen = resolve_backend(backend)
+    if chosen == "jax":
+        import jax.numpy as jnp
+
+        kernel = _get_jax_kernels()["response"]
+        n_pix = weights.shape[0]
+        A_j = jnp.asarray(A_mix)
+        if n_pix <= _DEFAULT_CHUNK:
+            resp = kernel(jnp.asarray(weights), A_j)
+            return np.asarray(resp, dtype=np.float64), chosen
+        out = np.empty((n_pix, A_mix.shape[1]), dtype=np.float64)
+
+        def dispatch(start, end):
+            return kernel(jnp.asarray(weights[start:end]), A_j)
+
+        def write(start, end, chunk):
+            out[start:end] = np.asarray(chunk, dtype=np.float64)
+
+        _jax_for_chunks(n_pix, _DEFAULT_CHUNK, dispatch, write)
+        return out, chosen
+    if chosen == "cupy":
+        import cupy as cp
+
+        resp = cp.matmul(cp.asarray(weights), cp.asarray(A_mix))
+        return cp.asnumpy(resp), chosen
+    return weights @ A_mix, "numpy"
 
 
 def apply_weights_to_maps(
@@ -383,36 +688,160 @@ def apply_weights_to_maps(
         If shape matches weights, treated as (P, F).
     """
     weights = np.asarray(weights, dtype=np.float64)
-    maps = np.asarray(maps, dtype=np.float64)
-    n_pix, n_freq = weights.shape
-
-    if maps.shape == (n_freq, n_pix):
-        maps_pf = maps.T
-        layout = "fp"
-    elif maps.shape == (n_pix, n_freq):
-        maps_pf = maps
-        layout = "pf"
-    else:
-        raise ValueError(
-            f"maps shape {maps.shape} incompatible with weights {weights.shape}"
-        )
-
+    maps_pf = _maps_as_pf(weights, maps)
+    n_pix = weights.shape[0]
     chosen = resolve_backend(backend)
     if chosen == "jax":
         import jax.numpy as jnp
-        try:
-            import jax
-            jax.config.update("jax_enable_x64", True)
-        except Exception:
-            pass
-        out = jnp.sum(jnp.asarray(weights) * jnp.asarray(maps_pf), axis=1)
-        return np.asarray(out.block_until_ready()), chosen
+
+        kernel = _get_jax_kernels()["apply"]
+        if n_pix <= _DEFAULT_CHUNK:
+            out = kernel(jnp.asarray(weights), jnp.asarray(maps_pf))
+            return np.asarray(out, dtype=np.float64), chosen
+        out = np.empty((n_pix,), dtype=np.float64)
+
+        def dispatch(start, end):
+            return kernel(jnp.asarray(weights[start:end]), jnp.asarray(maps_pf[start:end]))
+
+        def write(start, end, chunk):
+            out[start:end] = np.asarray(chunk, dtype=np.float64)
+
+        _jax_for_chunks(n_pix, _DEFAULT_CHUNK, dispatch, write)
+        return out, chosen
     if chosen == "cupy":
         import cupy as cp
-        out = cp.sum(cp.asarray(weights) * cp.asarray(maps_pf), axis=1)
+
+        w_g = cp.asarray(weights)
+        m_g = cp.asarray(maps_pf)
+        out = cp.matmul(w_g[:, None, :], m_g[:, :, None])[:, 0, 0]
         return cp.asnumpy(out), chosen
-    # numpy / numba: plain numpy is already optimal for this elementwise sum
     return np.sum(weights * maps_pf, axis=1), "numpy"
+
+
+def ilc_pixel_pipeline(
+    cov: np.ndarray,
+    A_mix: np.ndarray,
+    maps: np.ndarray,
+    backend: str = "auto",
+    chunk_size: int = _DEFAULT_CHUNK,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+    """
+    Fused cov → weights → response → map combination.
+
+    Parameters
+    ----------
+    cov : (N_pix, N_freq, N_freq)
+    A_mix : (N_freq, N_comp)
+    maps : (N_freq, N_pix) or (N_pix, N_freq)
+
+    Returns
+    -------
+    weights : (N_pix, N_freq)
+    response : (N_pix, N_comp)
+    combined : (N_pix,)
+    backend_used : str
+    """
+    cov = np.asarray(cov, dtype=np.float64)
+    A_mix = np.asarray(A_mix, dtype=np.float64)
+    n_pix, n_freq, _ = cov.shape
+    maps_pf = _maps_as_pf_shapes(n_pix, n_freq, maps)
+    chosen = resolve_backend(backend)
+    if chosen == "jax":
+        import jax.numpy as jnp
+
+        kernel = _get_jax_kernels()["pipeline"]
+        A_j = jnp.asarray(A_mix)
+        n_comp = A_mix.shape[1]
+        if n_pix <= chunk_size:
+            w, resp, comb = kernel(jnp.asarray(cov), A_j, jnp.asarray(maps_pf))
+            return (
+                np.asarray(w, dtype=np.float64),
+                np.asarray(resp, dtype=np.float64),
+                np.asarray(comb, dtype=np.float64),
+                chosen,
+            )
+        w_out = np.empty((n_pix, n_freq), dtype=np.float64)
+        r_out = np.empty((n_pix, n_comp), dtype=np.float64)
+        c_out = np.empty((n_pix,), dtype=np.float64)
+
+        def dispatch(start, end):
+            return kernel(
+                jnp.asarray(cov[start:end]),
+                A_j,
+                jnp.asarray(maps_pf[start:end]),
+            )
+
+        def write(start, end, result):
+            w, resp, comb = result
+            w_out[start:end] = np.asarray(w, dtype=np.float64)
+            r_out[start:end] = np.asarray(resp, dtype=np.float64)
+            c_out[start:end] = np.asarray(comb, dtype=np.float64)
+
+        _jax_for_chunks(n_pix, chunk_size, dispatch, write)
+        return w_out, r_out, c_out, chosen
+
+    w, used = compute_ilc_weights_from_cov(cov, A_mix, backend=chosen)
+    resp, _ = ilc_response(w, A_mix, backend="numpy")
+    comb, _ = apply_weights_to_maps(w, maps_pf, backend="numpy")
+    return w, resp, comb, used
+
+
+def ilc_pixel_pipeline_from_pairs(
+    pair_maps,
+    n_freq: int,
+    A_mix: np.ndarray,
+    maps: np.ndarray,
+    backend: str = "auto",
+    chunk_size: int = _DEFAULT_CHUNK,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+    """Fused pair-maps → unpack → weights → response → combined map."""
+    n_pairs = n_freq * (n_freq + 1) // 2
+    if len(pair_maps) != n_pairs:
+        raise ValueError(
+            f"expected {n_pairs} pair maps for n_freq={n_freq}, got {len(pair_maps)}"
+        )
+    packed = np.ascontiguousarray(_stack_pair_maps(pair_maps))
+    A_mix = np.asarray(A_mix, dtype=np.float64)
+    n_pix = packed.shape[0]
+    maps_pf = _maps_as_pf_shapes(n_pix, n_freq, maps)
+    chosen = resolve_backend(backend)
+    if chosen == "jax":
+        import jax.numpy as jnp
+
+        kernel = _get_jax_kernels()["packed_pipeline"]
+        idx = jnp.asarray(pair_index_matrix(n_freq))
+        A_j = jnp.asarray(A_mix)
+        n_comp = A_mix.shape[1]
+        if n_pix <= chunk_size:
+            w, resp, comb = kernel(jnp.asarray(packed), A_j, jnp.asarray(maps_pf), idx)
+            return (
+                np.asarray(w, dtype=np.float64),
+                np.asarray(resp, dtype=np.float64),
+                np.asarray(comb, dtype=np.float64),
+                chosen,
+            )
+        w_out = np.empty((n_pix, n_freq), dtype=np.float64)
+        r_out = np.empty((n_pix, n_comp), dtype=np.float64)
+        c_out = np.empty((n_pix,), dtype=np.float64)
+
+        def dispatch(start, end):
+            return kernel(
+                jnp.asarray(packed[start:end]),
+                A_j,
+                jnp.asarray(maps_pf[start:end]),
+                idx,
+            )
+
+        def write(start, end, result):
+            w, resp, comb = result
+            w_out[start:end] = np.asarray(w, dtype=np.float64)
+            r_out[start:end] = np.asarray(resp, dtype=np.float64)
+            c_out[start:end] = np.asarray(comb, dtype=np.float64)
+
+        _jax_for_chunks(n_pix, chunk_size, dispatch, write)
+        return w_out, r_out, c_out, chosen
+    cov = packed[:, pair_index_matrix(n_freq)]
+    return ilc_pixel_pipeline(cov, A_mix, maps_pf, backend=chosen, chunk_size=chunk_size)
 
 
 def env_backend_override() -> Optional[str]:

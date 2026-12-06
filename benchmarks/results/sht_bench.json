@@ -1,0 +1,46 @@
+{
+  "configs": [
+    {
+      "label": "nside256_lmax512",
+      "nside": 256,
+      "lmax": 512,
+      "healpy_map2alm_iter3_s": 0.24896986095700413,
+      "ducc0_map2alm_iter3_s": 0.023088625050149858,
+      "ducc0_map2alm_iter0_s": 0.0038652949733659625,
+      "healpy_alm2map_s": 0.032881689025089145,
+      "ducc0_alm2map_s": 0.0011502760462462902
+    },
+    {
+      "label": "nside512_lmax1024",
+      "nside": 512,
+      "lmax": 1024,
+      "healpy_map2alm_iter3_s": 0.3911832890007645,
+      "ducc0_map2alm_iter3_s": 0.0800462590996176,
+      "ducc0_map2alm_iter0_s": 0.011909177992492914,
+      "healpy_alm2map_s": 0.05295203800778836,
+      "ducc0_alm2map_s": 0.00828350498341024
+    },
+    {
+      "label": "nside1024_lmax2048",
+      "nside": 1024,
+      "lmax": 2048,
+      "healpy_map2alm_iter3_s": 0.7591040950501338,
+      "ducc0_map2alm_iter3_s": 0.29612537508364767,
+      "ducc0_map2alm_iter0_s": 0.04961562994867563,
+      "healpy_alm2map_s": 0.10953556699678302,
+      "ducc0_alm2map_s": 0.0346984009956941
+    },
+    {
+      "label": "flamingo_nside2048_lmax4096",
+      "nside": 2048,
+      "lmax": 4096,
+      "healpy_map2alm_iter3_s": 2.411,
+      "ducc0_map2alm_iter3_s": 1.449,
+      "ducc0_map2alm_iter0_s": 0.255,
+      "healpy_alm2map_s": 0.326,
+      "ducc0_alm2map_s": 0.161,
+      "map2alm_iter3_maxabs_diff": 1.751e-19,
+      "note": "one real homog 143 GHz map; 6-frequency analysis ~6x these map2alm times"
+    }
+  ]
+}
